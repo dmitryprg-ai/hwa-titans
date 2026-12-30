@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dungeon of the Titans
 // @namespace    http://tampermonkey.net/
-// @version      2026-11-25_v.3.9.1
+// @version      2026-12-30_v.3.10
 // @description  try to take over the world!
 // @author       You
 // @match        https://www.hero-wars-alliance.com/*
@@ -34,7 +34,7 @@
     const MACRO_RELOAD_REASONS_KEY = 'macroReloadReasons'
 
     // keep in sync with the @version header above; GM_info is used when the manager exposes it
-    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '2026-11-25_v.3.9.1'
+    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '2026-12-30_v.3.10'
 
     // Diagnostic log: only what is worth reporting - errors and reloads - kept across reloads.
     // The on-screen action log holds 20 lines and the macro refills it within seconds of coming
@@ -1166,15 +1166,56 @@
             if (readFramebuffer) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null)
             if (packBuffer) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
 
-            const results = batch.map(req => req.coords.map(([x, y]) => {
-                gl.readPixels(x, gl.canvas.height - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
-                return [pixels[0], pixels[1], pixels[2]]
-            }))
-
-            if (packBuffer) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, packBuffer)
-            if (readFramebuffer) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFramebuffer)
+            let results
+            try {
+                results = batch.map(req => {
+                    if (req.rect) {
+                        const { fx1, fy1, fx2, fy2 } = req.rect
+                        const cw = gl.canvas.width
+                        const ch = gl.canvas.height
+                        const x0 = Math.max(0, Math.floor(fx1 * cw))
+                        const y0 = Math.max(0, Math.floor(fy1 * ch))
+                        const x1 = Math.min(cw, Math.ceil(fx2 * cw))
+                        const y1 = Math.min(ch, Math.ceil(fy2 * ch))
+                        const w = Math.max(0, x1 - x0)
+                        const h = Math.max(0, y1 - y0)
+                        if (w === 0 || h === 0) return { w: 0, h: 0, data: new Uint8Array(0), fromFrame }
+                        const data = new Uint8Array(w * h * 4)
+                        const packAlign = gl.getParameter(gl.PACK_ALIGNMENT)
+                        const packRowLen = gl.getParameter(gl.PACK_ROW_LENGTH)
+                        const packSkipPx = gl.getParameter(gl.PACK_SKIP_PIXELS)
+                        const packSkipRows = gl.getParameter(gl.PACK_SKIP_ROWS)
+                        if (packAlign !== 4) gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
+                        if (packRowLen !== 0) gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
+                        if (packSkipPx !== 0) gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
+                        if (packSkipRows !== 0) gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
+                        try {
+                            gl.readPixels(x0, ch - y1, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data)
+                        } catch {
+                            return null
+                        } finally {
+                            if (packAlign !== 4) gl.pixelStorei(gl.PACK_ALIGNMENT, packAlign)
+                            if (packRowLen !== 0) gl.pixelStorei(gl.PACK_ROW_LENGTH, packRowLen)
+                            if (packSkipPx !== 0) gl.pixelStorei(gl.PACK_SKIP_PIXELS, packSkipPx)
+                            if (packSkipRows !== 0) gl.pixelStorei(gl.PACK_SKIP_ROWS, packSkipRows)
+                        }
+                        return { w, h, data, fromFrame }
+                    }
+                    return req.coords.map(([x, y]) => {
+                        gl.readPixels(x, gl.canvas.height - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+                        return [pixels[0], pixels[1], pixels[2]]
+                    })
+                })
+            } finally {
+                if (packBuffer) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, packBuffer)
+                if (readFramebuffer) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFramebuffer)
+            }
 
             batch.forEach((req, i) => {
+                if (req.rect) {
+                    req.resolve(results[i])
+                    return
+                }
                 const colors = results[i]
                 // a real screen is never pure black at every sampled point, read after read
                 if (!document.hidden && colors.length && colors.every(c => c[0] === 0 && c[1] === 0 && c[2] === 0)) {
@@ -1215,6 +1256,404 @@
                     if (pendingReads.includes(req)) serviceRead()
                 }, READ_FALLBACK_MS)
             })
+        }
+
+        function readRegion(fx1, fy1, fx2, fy2) {
+            return new Promise(resolve => {
+                const req = { rect: { fx1, fy1, fx2, fy2 }, resolve }
+                pendingReads.push(req)
+                setTimeout(() => {
+                    if (pendingReads.includes(req)) serviceRead()
+                }, READ_FALLBACK_MS)
+            })
+        }
+
+        // ============ DUNGEON BATTLES COUNTER (100-battle limit) ============
+        // The dungeon HUD shows "[cyan ticket icon] N/100 [+]" in the top-right corner next to the
+        // exit button. Rather than pinning fixed pixels for the digits (which shift as the centered
+        // text shrinks from "100/100" to "0/100" and across aspect ratios/DPR), locate the green '+'
+        // circle and cyan ticket icon inside one small WebGL region, lock to the dark pill's gold top
+        // and bottom borders, segment glyphs by connected components, find '/', and check whether the
+        // numerator is a single '0' (structurally and against the live '0' glyphs in "/100").
+        const DUNGEON_COUNTER_ROI = { fx1: 0.74, fy1: 0.03, fx2: 0.94, fy2: 0.13 }
+
+        function histogramPercentile(hist, total, p) {
+            if (!total) return 0
+            const target = Math.floor((total - 1) * p)
+            let acc = 0
+            for (let v = 0; v < 256; v++) {
+                acc += hist[v]
+                if (acc > target) return v
+            }
+            return 255
+        }
+
+        function findMaskComponents(mask, w, h, connect8 = true) {
+            const visited = new Uint8Array(w * h)
+            const comps = []
+            const qx = new Int32Array(w * h)
+            const qy = new Int32Array(w * h)
+            const dirs = connect8
+                ? [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]
+                : [[-1, 0], [1, 0], [0, -1], [0, 1]]
+
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    const start = y * w + x
+                    if (!mask[start] || visited[start]) continue
+                    visited[start] = 1
+                    let head = 0, tail = 0
+                    qx[tail] = x; qy[tail] = y; tail++
+                    let minX = x, maxX = x, minY = y, maxY = y
+                    while (head < tail) {
+                        const cx = qx[head], cy = qy[head]; head++
+                        if (cx < minX) minX = cx
+                        if (cx > maxX) maxX = cx
+                        if (cy < minY) minY = cy
+                        if (cy > maxY) maxY = cy
+                        for (let d = 0; d < dirs.length; d++) {
+                            const nx = cx + dirs[d][0], ny = cy + dirs[d][1]
+                            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
+                            const ni = ny * w + nx
+                            if (mask[ni] && !visited[ni]) {
+                                visited[ni] = 1
+                                qx[tail] = nx; qy[tail] = ny; tail++
+                            }
+                        }
+                    }
+                    const bw = maxX - minX + 1
+                    const bh = maxY - minY + 1
+                    const glyphPixels = new Uint8Array(bw * bh)
+                    for (let i = 0; i < tail; i++) {
+                        glyphPixels[(qy[i] - minY) * bw + (qx[i] - minX)] = 1
+                    }
+                    comps.push({
+                        minX, maxX, minY, maxY,
+                        w: bw,
+                        h: bh,
+                        count: tail,
+                        cx: (minX + maxX) / 2,
+                        cy: (minY + maxY) / 2,
+                        pixels: glyphPixels
+                    })
+                }
+            }
+            return comps
+        }
+
+        function isCounterSlashGlyph(g) {
+            const aspect = g.w / g.h
+            if (aspect < 0.18 || aspect > 0.72) return false
+            const { w, h, pixels: gp } = g
+            let tl = 0, tlN = 0, tr = 0, trN = 0, bl = 0, blN = 0, br = 0, brN = 0
+            let topSumX = 0, topCount = 0, botSumX = 0, botCount = 0
+            for (let y = 0; y < h; y++) {
+                const ny = (y + 0.5) / h
+                for (let x = 0; x < w; x++) {
+                    const nx = (x + 0.5) / w
+                    const v = gp[y * w + x]
+                    if (ny <= 0.35) {
+                        if (v) { topSumX += nx; topCount++ }
+                        if (nx <= 0.35) { tlN++; tl += v }
+                        if (nx >= 0.60) { trN++; tr += v }
+                    }
+                    if (ny >= 0.65) {
+                        if (v) { botSumX += nx; botCount++ }
+                        if (nx <= 0.40) { blN++; bl += v }
+                        if (nx >= 0.65) { brN++; br += v }
+                    }
+                }
+            }
+            if (!topCount || !botCount || !tlN || !trN || !blN || !brN) return false
+            return (tl / tlN) <= 0.08 && (br / brN) <= 0.08 &&
+                (tr / trN) >= 0.25 && (bl / blN) >= 0.25 &&
+                (topSumX / topCount - botSumX / botCount) >= 0.32
+        }
+
+        function isCounterZeroGlyph(g) {
+            const { w, h, pixels: gp } = g
+            const aspect = w / h
+            if (aspect < 0.35 || aspect > 0.85) return false
+
+            // In this bold condensed font each side stroke is ~32% of the width, so the central
+            // hollow channel occupies nx in [0.40, 0.60], ny in [0.35, 0.65].
+            let centerInk = 0, centerN = 0
+            let topInk = 0, topN = 0
+            let botInk = 0, botN = 0
+            let leftWallRows = 0, rightWallRows = 0, midRows = 0
+
+            for (let y = 0; y < h; y++) {
+                const ny = (y + 0.5) / h
+                let hasLeft = false, hasRight = false
+                for (let x = 0; x < w; x++) {
+                    const nx = (x + 0.5) / w
+                    const v = gp[y * w + x]
+                    if (ny >= 0.35 && ny <= 0.65 && nx >= 0.40 && nx <= 0.60) {
+                        centerN++; centerInk += v
+                    }
+                    if (ny <= 0.22 && nx >= 0.20 && nx <= 0.80) {
+                        topN++; topInk += v
+                    }
+                    if (ny >= 0.78 && nx >= 0.20 && nx <= 0.80) {
+                        botN++; botInk += v
+                    }
+                    if (ny >= 0.22 && ny <= 0.78) {
+                        if (nx <= 0.38 && v) hasLeft = true
+                        if (nx >= 0.62 && v) hasRight = true
+                    }
+                }
+                if (ny >= 0.22 && ny <= 0.78) {
+                    midRows++
+                    if (hasLeft) leftWallRows++
+                    if (hasRight) rightWallRows++
+                }
+            }
+            if (!centerN || centerInk / centerN > 0.12) return false
+            if (!topN || topInk / topN < 0.35) return false
+            if (!botN || botInk / botN < 0.35) return false
+            if (!midRows || leftWallRows / midRows < 0.85 || rightWallRows / midRows < 0.85) return false
+
+            // Enclosed hole topology (4-connected background inside 1px-padded bounding box):
+            // '0' has exactly one tall centered hole; 1/2/3/5/7 have 0, 8 has 2, 4/6/9 have a small off-center hole.
+            const pw = w + 2, ph = h + 2
+            const inv = new Uint8Array(pw * ph)
+            inv.fill(1)
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    if (gp[y * w + x]) inv[(y + 1) * pw + (x + 1)] = 0
+                }
+            }
+            const bgComps = findMaskComponents(inv, pw, ph, false)
+            const minHoleArea = Math.max(2, Math.round(w * h * 0.03))
+            const holes = bgComps.filter(c =>
+                c.minX > 0 && c.maxX < pw - 1 && c.minY > 0 && c.maxY < ph - 1 && c.count >= minHoleArea
+            )
+            if (holes.length !== 1) return false
+
+            const hole = holes[0]
+            const holeHFrac = hole.h / h
+            const holeCyFrac = (hole.cy - 1) / h
+            return holeHFrac >= 0.40 && holeCyFrac >= 0.36 && holeCyFrac <= 0.64
+        }
+
+        function counterGlyphIoU(a, b) {
+            const gw = 12, gh = 20
+            let inter = 0, union = 0
+            for (let y = 0; y < gh; y++) {
+                const ay = Math.min(a.h - 1, Math.floor((y + 0.5) * a.h / gh))
+                const by = Math.min(b.h - 1, Math.floor((y + 0.5) * b.h / gh))
+                for (let x = 0; x < gw; x++) {
+                    const ax = Math.min(a.w - 1, Math.floor((x + 0.5) * a.w / gw))
+                    const bx = Math.min(b.w - 1, Math.floor((x + 0.5) * b.w / gw))
+                    const va = a.pixels[ay * a.w + ax]
+                    const vb = b.pixels[by * b.w + bx]
+                    if (va && vb) inter++
+                    if (va || vb) union++
+                }
+            }
+            return union ? inter / union : 0
+        }
+
+        function analyzeDungeonBattlesCounter(region) {
+            if (!region || !region.fromFrame) return null
+            const { w, h, data } = region
+            if (w < 40 || h < 15) return null
+
+            const idxAt = (x, y) => ((h - 1 - y) * w + x) * 4
+
+            // 1. Locate the green '+' circle button on the right side of the counter pill
+            const greenMask = new Uint8Array(w * h)
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    const i = idxAt(x, y)
+                    const r = data[i], g = data[i + 1], b = data[i + 2]
+                    if (g >= 105 && g - r >= 30 && g - b >= 40) greenMask[y * w + x] = 1
+                }
+            }
+            const greenComps = findMaskComponents(greenMask, w, h, true).filter(c => {
+                if (c.h < Math.max(8, h * 0.20) || c.h > h * 0.75) return false
+                const ar = c.w / c.h
+                if (ar < 0.65 || ar > 1.50) return false
+                if (c.count < c.w * c.h * 0.22) return false
+                const cx = Math.round(c.cx), cy = Math.round(c.cy)
+                const rad = Math.max(1, Math.round(c.h * 0.14))
+                for (let dy = -rad; dy <= rad; dy++) {
+                    for (let dx = -rad; dx <= rad; dx++) {
+                        const xx = cx + dx, yy = cy + dy
+                        if (xx < 0 || xx >= w || yy < 0 || yy >= h) continue
+                        const i = idxAt(xx, yy)
+                        if (data[i] >= 160 && data[i + 1] >= 160 && data[i + 2] >= 130) return true
+                    }
+                }
+                return false
+            })
+            if (!greenComps.length) return null
+            greenComps.sort((a, b) => b.count - a.count)
+            const plus = greenComps[0]
+            const plusH = plus.h
+            const plusCy = plus.cy
+
+            // 2. Locate the cyan/blue dungeon ticket icon to the left of the green '+'
+            const iconSearchX1 = Math.max(0, Math.floor(plus.minX - plusH * 6.5))
+            const iconSearchX2 = Math.max(iconSearchX1, Math.floor(plus.minX - plusH * 1.5))
+            const iconSearchY1 = Math.max(0, Math.floor(plusCy - plusH * 1.1))
+            const iconSearchY2 = Math.min(h - 1, Math.ceil(plusCy + plusH * 1.1))
+            const isw = iconSearchX2 - iconSearchX1 + 1
+            const ish = iconSearchY2 - iconSearchY1 + 1
+            if (isw < 4 || ish < 6) return null
+
+            const cyanMask = new Uint8Array(isw * ish)
+            for (let y = 0; y < ish; y++) {
+                for (let x = 0; x < isw; x++) {
+                    const i = idxAt(iconSearchX1 + x, iconSearchY1 + y)
+                    const r = data[i], g = data[i + 1], b = data[i + 2]
+                    if (b >= 135 && g >= 115 && b - r >= 35) cyanMask[y * isw + x] = 1
+                }
+            }
+            const cyanComps = findMaskComponents(cyanMask, isw, ish, true).filter(c =>
+                c.h >= plusH * 0.40 && c.count >= plusH * plusH * 0.12
+            )
+            if (!cyanComps.length) return null
+            cyanComps.sort((a, b) => b.count - a.count)
+            const icon = cyanComps[0]
+            const iconRightX = iconSearchX1 + icon.maxX
+            const rawPillW = plus.minX - iconRightX
+            if (rawPillW < plusH * 2.0 || rawPillW > plusH * 6.5) return null
+
+            // Inset horizontally past the icon's silver rim and the '+' circle's gold rim
+            const pillX1 = Math.min(w - 2, iconRightX + Math.max(3, Math.round(plusH * 0.18)))
+            const pillX2 = Math.max(pillX1 + 4, plus.minX - Math.max(4, Math.round(plusH * 0.30)))
+            const pw = pillX2 - pillX1 + 1
+            if (pw < 20) return null
+
+            // Lock vertically to the pill's top and bottom gold borders via 35th-percentile row brightness
+            const rowHist = new Uint32Array(256)
+            const rowP35 = (y) => {
+                rowHist.fill(0)
+                for (let x = pillX1; x <= pillX2; x++) {
+                    const i = idxAt(x, y)
+                    rowHist[Math.max(data[i], data[i + 1], data[i + 2])]++
+                }
+                return histogramPercentile(rowHist, pw, 0.35)
+            }
+            const midY = Math.min(h - 1, Math.max(0, Math.round(plusCy)))
+            const bgMid = rowP35(midY)
+            if (bgMid > 75) return null
+
+            const borderCut = bgMid + 35
+            let topBorder = Math.max(0, Math.floor(plusCy - plusH * 0.70))
+            for (let y = midY; y >= topBorder; y--) {
+                if (rowP35(y) > borderCut) { topBorder = y; break }
+            }
+            let botBorder = Math.min(h - 1, Math.ceil(plusCy + plusH * 0.75))
+            for (let y = midY; y <= botBorder; y++) {
+                if (rowP35(y) > borderCut) { botBorder = y; break }
+            }
+            const padY = Math.max(1, Math.round(plusH * 0.08))
+            const pillY1 = topBorder + padY
+            const pillY2 = botBorder - padY
+            const ph = pillY2 - pillY1 + 1
+            if (ph < Math.max(10, Math.round(plusH * 0.60))) return null
+
+            // 3. Per-channel background estimation and color-agnostic binarization (handles white, red, orange, gray digits)
+            const histR = new Uint32Array(256)
+            const histG = new Uint32Array(256)
+            const histB = new Uint32Array(256)
+            const pillCount = pw * ph
+            for (let y = pillY1; y <= pillY2; y++) {
+                for (let x = pillX1; x <= pillX2; x++) {
+                    const i = idxAt(x, y)
+                    histR[data[i]]++
+                    histG[data[i + 1]]++
+                    histB[data[i + 2]]++
+                }
+            }
+            const bgR = histogramPercentile(histR, pillCount, 0.30)
+            const bgG = histogramPercentile(histG, pillCount, 0.30)
+            const bgB = histogramPercentile(histB, pillCount, 0.30)
+            if (Math.max(bgR, bgG, bgB) > 75) return null
+
+            const deltas = new Uint8Array(pillCount)
+            const histD = new Uint32Array(256)
+            for (let y = 0; y < ph; y++) {
+                for (let x = 0; x < pw; x++) {
+                    const i = idxAt(pillX1 + x, pillY1 + y)
+                    const d = Math.max(0, Math.min(255, Math.max(data[i] - bgR, data[i + 1] - bgG, data[i + 2] - bgB)))
+                    deltas[y * pw + x] = d
+                    histD[d]++
+                }
+            }
+            const fgPeak = histogramPercentile(histD, pillCount, 0.98)
+            if (fgPeak < 85) return null
+            const thresh = Math.max(60, Math.min(115, Math.round(fgPeak * 0.42)))
+
+            const textMask = new Uint8Array(pillCount)
+            for (let i = 0; i < pillCount; i++) {
+                if (deltas[i] >= thresh) textMask[i] = 1
+            }
+
+            // 4. Connected-component glyph segmentation
+            const minGlyphH = Math.max(6, ph * 0.40)
+            const minGlyphArea = Math.max(6, Math.round(ph * 0.4))
+            const glyphs = findMaskComponents(textMask, pw, ph, true)
+                .filter(c => c.h >= minGlyphH && c.count >= minGlyphArea)
+                .sort((a, b) => a.cx - b.cx)
+            if (glyphs.length < 3) return null
+
+            // Guardrail: refuse to judge if a full-height glyph is clipped against the left/right crop edge
+            if (glyphs[0].minX === 0 || glyphs[glyphs.length - 1].maxX === pw - 1) return null
+
+            // 5. Find the single '/' separator
+            const slashIndices = []
+            for (let i = 1; i < glyphs.length - 1; i++) {
+                if (isCounterSlashGlyph(glyphs[i])) slashIndices.push(i)
+            }
+            if (slashIndices.length !== 1) return null
+
+            const slashIdx = slashIndices[0]
+            const leftGlyphs = glyphs.slice(0, slashIdx)
+            const rightGlyphs = glyphs.slice(slashIdx + 1)
+            if (leftGlyphs.length < 1 || rightGlyphs.length < 2) return null
+
+            // 6. Strict '0' check (+ live-frame IoU check against the '0' glyphs in "/100")
+            let isZero = false
+            let bestIoU = null
+            const refZeros = rightGlyphs.filter(rg => isCounterZeroGlyph(rg))
+            if (leftGlyphs.length === 1) {
+                const g = leftGlyphs[0]
+                if (isCounterZeroGlyph(g)) {
+                    if (refZeros.length > 0) {
+                        bestIoU = 0
+                        for (const ref of refZeros) {
+                            const hDiff = Math.abs(g.h - ref.h) / ref.h
+                            const wDiff = Math.abs(g.w - ref.w) / ref.w
+                            if (hDiff <= 0.25 && wDiff <= 0.30) {
+                                const iou = counterGlyphIoU(g, ref)
+                                if (iou > bestIoU) bestIoU = iou
+                            }
+                        }
+                        isZero = bestIoU >= 0.68
+                    } else {
+                        isZero = true
+                    }
+                }
+            }
+
+            return {
+                isZero,
+                leftDigits: leftGlyphs.length,
+                rightDigits: rightGlyphs.length,
+                refZerosCount: refZeros.length,
+                bestIoU,
+                thresh,
+                bg: [bgR, bgG, bgB]
+            }
+        }
+
+        async function readDungeonBattlesCounter() {
+            const { fx1, fy1, fx2, fy2 } = DUNGEON_COUNTER_ROI
+            const region = await readRegion(fx1, fy1, fx2, fy2)
+            return analyzeDungeonBattlesCounter(region)
         }
 
         // ============ RECORDER ============
@@ -4240,6 +4679,64 @@
 
             let checkIf5Titans = {pixels: popupBattleResult5Titans, actionType: actionJumpIfScreen, title: "Check if there are 5 titans", threshold: 20, jumpTitle: check5TitansHpTitle}
 
+            // ======= dungeon battles limit (100 battles/day counter) =======
+            let dungeonCounterLogged = false
+            let lastCounterRead = null
+
+            async function stopDungeonOnLimit(res) {
+                if (isRunningMacro != MACRO_DUNGEON) return
+                const message = 'Достигнут лимит боёв в подземелье (счётчик на 0). Прохождение остановлено.'
+                const meta = res
+                    ? 'left=' + res.leftDigits + ' right=' + res.rightDigits +
+                      (res.bestIoU != null ? ' iou=' + res.bestIoU.toFixed(2) : '') +
+                      ' bg=[' + res.bg.join(',') + '] thresh=' + res.thresh
+                    : ''
+                addError(message)
+                diagLog('stop', message + (meta ? ' | ' + meta : ''), false)
+                const summary = getMacroSessionSummary()
+                skipUntilAction = null
+                setActivated(dailyButton, false, BUTTON_TEXT_STOP_CUSTOM, BUTTON_TEXT_RUN_CUSTOM)
+                isRunningMacro = null
+                await releaseWakeLock()
+                localStorage.setItem(LAST_MACRO_KEY, null)
+                showMacroErrorPopup(`${message}\n\n${summary}`)
+                await sendTelegramNotify(`🛑 ${message}\nВремя: ${formatNowForTelegram()}\n${summary}`)
+            }
+
+            async function stopIfDungeonLimitReached() {
+                if (isRunningMacro != MACRO_DUNGEON || reloadInFlight || document.hidden) return false
+                const first = await readDungeonBattlesCounter()
+                lastCounterRead = first
+                if (!first) return false
+                if (!first.isZero) {
+                    if (!dungeonCounterLogged) {
+                        dungeonCounterLogged = true
+                        diagLog('dungeon', 'счётчик боёв подземелья найден (остались бои, цифр: ' +
+                            first.leftDigits + '/' + first.rightDigits + ')', false)
+                    }
+                    return false
+                }
+                // Confirm on a second fresh frame so a transition/animation frame cannot cause a false stop
+                await sleep(250, MACRO_DUNGEON)
+                if (isRunningMacro != MACRO_DUNGEON || reloadInFlight || document.hidden) return false
+                const second = await readDungeonBattlesCounter()
+                lastCounterRead = second
+                if (!second || !second.isZero) return false
+                await stopDungeonOnLimit(second)
+                return true
+            }
+
+            const checkBattlesCounter = {
+                actionType: actionCustom,
+                title: "Checking dungeon battles counter",
+                skipLog: true,
+                run: async () => {
+                    lastCounterRead = null
+                    await stopIfDungeonLimitReached()
+                    return null
+                }
+            }
+
             // ======= dungeon gates =======
             const gateRight = {x: 0.691268, y: 0.5, delay: DELAY_AFTER_GATE_CLICKED, actionType: actionClick, title: "Clicking on right gate"}
             const gateMid = {x: 0.500, y: 0.5, delay: DELAY_AFTER_GATE_CLICKED, actionType: actionClick, title: "Clicking on mid gate"}
@@ -4281,6 +4778,7 @@
                             return null
                         }
                         if (await screenMatches(levelPixels, 15)) {
+                            if (await stopIfDungeonLimitReached()) return null
                             await runActions([gateClick], MACRO_DUNGEON, 0)
                             return gateClick
                         }
@@ -4452,6 +4950,21 @@
             function fastPass(x, checkTitle, levelPixels, levelName) {
                 const actions = [{x, y: 0.389100, actionType: actionClick, title: "Fast pass", delay: 100}]
                 for (let i=0; i<10; i++) {
+                    const tickIndex = i
+                    actions.push({
+                        actionType: actionCustom,
+                        title: checkTitle,
+                        skipLog: true,
+                        run: async () => {
+                            // If the battle result popup was still fading out during checkBattlesCounter,
+                            // check on every walk tick until the HUD appears; also re-check mid-walk in
+                            // case the counter animates 1->0 slightly after returning to the hallway.
+                            if (lastCounterRead == null || tickIndex === 3 || tickIndex === 6) {
+                                await stopIfDungeonLimitReached()
+                            }
+                            return null
+                        }
+                    })
                     actions.push({pixels: popupOneRoomSelection, actionType: actionJumpIfScreen, threshold: 20, title: checkTitle, jumpTitle: roomSelectionTitle, skipLog: true})
                     actions.push({pixels: popupTwoRoomsSelection, actionType: actionJumpIfScreen, threshold: 20, title: checkTitle, jumpTitle: roomSelectionTitle, skipLog: true})
                     if (i >= 3) {
@@ -4506,7 +5019,7 @@
             const battleActions = [
                 waitForBattlefield, autoBattle, waitForConfirmBattle,
                 checkIf5Titans, checkHP4, skipCheckHP, checkHP5, delayAfterCheckHP,
-                confirmBattleDelay, confirmBattle
+                confirmBattleDelay, confirmBattle, checkBattlesCounter
             ]
 
             // ======== screen detection for the first floor =========
@@ -4606,6 +5119,10 @@
 
             }
 
+            if (isRunningMacro == MACRO_DUNGEON && skipUntilAction != null && await stopIfDungeonLimitReached()) {
+                return
+            }
+
             const jumpIfLvl234 = {pixels: screenLvl234, actionType: actionJumpIfScreen, jumpTitle: lvl234}
             const jumpIfLvl789 = {pixels: screenLvl789, actionType: actionJumpIfScreen, jumpTitle: lvl789}
             const jumpIfLvl5 = {pixels: screenLvl5, actionType: actionJumpIfScreen, jumpTitle: lvl(5)}
@@ -4642,14 +5159,15 @@
                     ...fastRight(screenLvl234, lvl(3)), title(lvl(3)), openGate(screenLvl234, gateMid, lvl(3), "Waiting for lvl2/3/4", fastRightClick), chooseRoom(gateMid, lvl(3)), title(lvl(3)), ...battleActions,
                     ...fastRight(screenLvl234, lvl(4)), title(lvl(4)), openGate(screenLvl234, gateMid, lvl(4), "Waiting for lvl2/3/4", fastRightClick), chooseRoom(gateMid, lvl(4)), title(lvl(4)), ...battleActions,
                     ...fastRight(screenLvl5, lvl(5)), title(lvl(5)), openGate(screenLvl5, gateLeft, lvl(5), "Waiting for lvl5", fastRightClick), chooseRoom(gateLeft, lvl(5)), title(lvl(5)), ...battleActions,
-                    title(floor1), waitForFloor1Done, floor1Done, waitForFloorConfirm, floorConfirm,
+                    title(floor1), waitForFloor1Done, checkBattlesCounter, floor1Done, waitForFloorConfirm, floorConfirm,
                     ...fastLeft(screenLvl6, lvl(6)), title(lvl(6)), openGate(screenLvl6, gateLeft, lvl(6), "Waiting for lvl6", fastLeftClick), chooseRoom(gateLeft, lvl(6)), title(lvl(6)), ...battleActions,
                     ...fastLeft(screenLvl789, lvl(7)), title(lvl(7)), openGate(screenLvl789, gateMid, lvl(7), "Waiting for mid gate scene", fastLeftClick), chooseRoom(gateMid, lvl(7)), title(lvl(7)), ...battleActions,
                     ...fastLeft(screenLvl789, lvl(8)), title(lvl(8)), openGate(screenLvl789, gateMid, lvl(8), "Waiting for mid gate scene", fastLeftClick), chooseRoom(gateMid, lvl(8)), title(lvl(8)), ...battleActions,
                     ...fastLeft(screenLvl789, lvl(9)), title(lvl(9)), openGate(screenLvl789, gateMid, lvl(9), "Waiting for mid gate scene", fastLeftClick), chooseRoom(gateMid, lvl(9)), title(lvl(9)), ...battleActions,
                     ...fastLeft(screenLvl0, lvl(0)), title(lvl(0)), openGate(screenLvl0, gateRight, lvl(0), "Waiting for right gate scene", fastLeftClick), chooseRoom(gateRight, lvl(0)), title(lvl(0)), ...battleActions,
-                    title(floor2), waitForFloor2Done, floor2Done, waitForFloorConfirm, floorConfirm,
+                    title(floor2), waitForFloor2Done, checkBattlesCounter, floor2Done, waitForFloorConfirm, floorConfirm,
                 ], MACRO_DUNGEON)
+                if (isRunningMacro != MACRO_DUNGEON) break
 
                 // за один проход итерации проходятся 2 этажа (floor1 и floor2)
                 for (let f = 0; f < 2; f++) {
